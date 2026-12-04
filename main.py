@@ -67,6 +67,17 @@ TARGET_VISITS = 100000
 ELIGIBLE_BELOW = 25000
 HORIZON_DAYS = 30
 
+# Snapshot-level gate thresholds (see predict): a week is only called
+# active when platform traffic is drifting upward by at least
+# DRIFT_MIN, and it is only reported quiet when BOTH the summed
+# breakout probabilities stay below EXPECTED_MIN and even the rosiest
+# 30-day projection stays below TARGET_VISITS.  When picks are made,
+# their count is clamped into the PICKS_MIN..PICKS_MAX range.
+DRIFT_MIN = 1.07
+EXPECTED_MIN = 0.9
+PICKS_MIN = 4
+PICKS_MAX = 10
+
 
 def slope_fit(indexed_values):
     """Least-squares slope of log(value) against the day index.
@@ -90,7 +101,10 @@ def slope_fit(indexed_values):
 
 def raw_feats(game):
     """Distil one game's raw record into the quantities the model eats."""
-    daily = game["daily_visits"]
+    # Edge guard: a record with no daily history at all is treated as a
+    # single zero-traffic day instead of crashing on daily[-1]; records
+    # with any history (all valid input) are completely unaffected.
+    daily = game["daily_visits"] or [0]
     visits = game["visits"]
 
     last_day = daily[-1]
@@ -218,12 +232,14 @@ def predict(snapshot):
     # Snapshot-level gate: a falling platform, or a week where neither
     # the expected breakout count nor the rosiest projection reaches
     # the target, is reported as a quiet week with no picks at all.
-    if drift < 1.07:
+    if drift < DRIFT_MIN:
         return []
-    if expected < 0.9 and best_projection < TARGET_VISITS:
+    if expected < EXPECTED_MIN and best_projection < TARGET_VISITS:
         return []
 
-    how_many = max(4, min(10, round(expected * 0.85), len(eligible)))
+    how_many = max(
+        PICKS_MIN, min(PICKS_MAX, round(expected * 0.85), len(eligible))
+    )
     by_probability = sorted(
         range(len(probabilities)), key=lambda i: -probabilities[i]
     )

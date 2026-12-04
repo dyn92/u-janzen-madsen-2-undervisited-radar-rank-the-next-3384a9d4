@@ -34,6 +34,11 @@ scores: if platform traffic is not drifting upward, or if the summed
 breakout probabilities and the best 30-day projection both stay low,
 the entry predicts no breakouts for that week. The number of picks
 scales with the expected breakout count, clamped between 4 and 10.
+The gate thresholds live in named constants at the top of `main.py`
+(`DRIFT_MIN`, `EXPECTED_MIN`, `PICKS_MIN`, `PICKS_MAX`, alongside
+`TARGET_VISITS` and `ELIGIBLE_BELOW`), and a game record with no daily
+history is treated as a single zero-traffic day rather than crashing;
+neither change alters the output on any valid snapshot.
 
 ## Running it
 
