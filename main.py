@@ -1,27 +1,30 @@
-"""Undervisited Radar -- pick the small games most likely to break out.
+"""Undervisited Radar: forecast which small games break out next.
 
-For every snapshot file in the input directory this program writes a
-ranked list of game ids: the titles still below 25,000 lifetime visits
-that the model expects to clear 100,000 visits during the 30 days after
-the snapshot date, ordered from most to least likely, capped at ten
-names.  A snapshot that looks quiet produces an empty list instead.
+The program scans a directory of snapshot files.  Every snapshot lists
+games together with their lifetime visit totals and a recent daily
+traffic history.  For each snapshot the program emits the ids of the
+games that are still small -- fewer than 25,000 lifetime visits -- yet
+look likely to pass 100,000 visits within thirty days of the snapshot.
+Ids come out best-first and there are never more than ten of them.
+When a snapshot shows no credible breakout candidate the answer is an
+empty ranking rather than a forced guess.
 
-Each eligible game is scored by a logistic regression on 24 numbers:
-its recent traffic level (final day, trailing 3-day, 7-day and
-whole-window averages), the least-squares slope of log daily visits
-across the full window and across just the last week, favourites per
-visit and mean session minutes as stickiness signals, release age, the
-count of days with any traffic, the peak day relative to the final day,
-two forward projections that compound the tail slope for 30 days under
-different slope caps, how many days the current pace would need to
-reach 100k, short-term momentum and acceleration, and two pieces of
-snapshot context -- overall platform drift and the game's percentile
-rank for level and for slope among the eligible set.  The regression
-coefficients below were fitted against the twelve practice snapshots
-shipped in the bounty kit.
+Scoring is done by a logistic regression over twenty-four features per
+game.  The features mix the game's own recent traffic (last day,
+short and long trailing averages), the trend of its log traffic over
+the whole window and over the final week, engagement ratios
+(favourites per visit, average session length), age and activity
+counts, two compounded thirty-day traffic projections, the time the
+present pace would need to reach the target, momentum and
+acceleration ratios, and two snapshot-relative quantities: how the
+game's level and slope rank against the other eligible games, plus the
+platform-wide traffic drift of the snapshot itself.  On top of the
+per-game probabilities a snapshot gate decides whether the week is
+active at all and how many picks to return.
 
-Only the Python 3 standard library is used and the output is fully
-deterministic: identical input always yields identical rankings.
+Everything is plain Python 3 standard library and the computation is
+deterministic, so the same input directory always produces the same
+output files.
 """
 
 import bisect
@@ -30,9 +33,14 @@ import math
 import os
 import sys
 
-# Fitted logistic-regression parameters (data, copied verbatim from the
-# training run): coefficient, feature mean and feature scale per slot.
-WTS = [
+# ---------------------------------------------------------------------------
+# Fitted model parameters.  These three tables are pure data produced by
+# the offline training run: COEF holds one logistic coefficient per
+# feature slot, while CENTRE and SPREAD hold the mean and scale used to
+# standardise each slot before the coefficients are applied.  Slot zero
+# is the intercept (centre 0, spread 1).
+# ---------------------------------------------------------------------------
+COEF = (
     -4.336206515157934, -0.05034398272347058, 0.08387034445174618,
     0.011293178084344772, 0.2514886079719944, 0.7267416045137968,
     -0.6166151626024952, 0.36542761839629023, 0.22406822860939735,
@@ -41,8 +49,8 @@ WTS = [
     -0.06747280723039757, -0.03935665215704016, 0.2070288197739333,
     0.00953157847268464, -0.13068883859391753, 0.3177567006726792,
     0.10212497847956842, 0.012235432963976398, -0.04849534730547752,
-]
-MU = [
+)
+CENTRE = (
     0.0, 0.8060290587825589, 0.6731755348414689, 0.6606889581983124,
     0.6753594381916211, 0.0762578509363918, 0.0727607089366021,
     0.5246721000601697, 0.6949354838709677, 0.5780501792114695,
@@ -51,8 +59,8 @@ MU = [
     1.3537040574632535, 1.3693907308922975, 0.16516129032258065,
     -0.007072052164032833, 0.5031667683023184, 0.5041962544123283,
     0.6216405860856693, 0.4339107478824912,
-]
-SD = [
+)
+SPREAD = (
     1.0, 0.13149902098839392, 0.2208732039983199, 0.21460571645246976,
     0.22442979694556273, 0.43470294538842946, 0.715365394429272,
     0.2984697492663668, 0.38740678536009854, 0.37716311669877906,
@@ -61,204 +69,220 @@ SD = [
     0.3236162352825347, 1.1922852176762275, 0.37132605416474734,
     0.22241387677226185, 0.288081271266775, 0.28882515320472235,
     0.7278615897197385, 0.42144981329111875,
-]
+)
 
+# Breakout definition and eligibility ceiling.
 TARGET_VISITS = 100000
 ELIGIBLE_BELOW = 25000
 HORIZON_DAYS = 30
 
-# Snapshot-level gate thresholds (see predict): a week is only called
-# active when platform traffic is drifting upward by at least
-# DRIFT_MIN, and it is only reported quiet when BOTH the summed
-# breakout probabilities stay below EXPECTED_MIN and even the rosiest
-# 30-day projection stays below TARGET_VISITS.  When picks are made,
-# their count is clamped into the PICKS_MIN..PICKS_MAX range.
+# Snapshot gate constants.  A week counts as active only when the
+# platform drift reaches DRIFT_MIN.  It is declared quiet when the
+# expected number of breakouts is under EXPECTED_MIN *and* even the
+# most optimistic projection cannot reach the target.  The number of
+# returned picks is always clamped into PICKS_MIN..PICKS_MAX.
 DRIFT_MIN = 1.07
 EXPECTED_MIN = 0.9
 PICKS_MIN = 4
 PICKS_MAX = 10
 
 
-def slope_fit(indexed_values):
-    """Least-squares slope of log(value) against the day index.
+def _log_trend(pairs):
+    """Slope of the least-squares line through (day, log value) points.
 
-    Points whose value is not positive have no logarithm and are left
-    out; with fewer than three usable points there is no trend worth
-    reporting, so the slope is defined as zero.
+    Days with a non-positive value cannot be logged and are skipped.
+    Fewer than three usable points, or days that do not vary at all,
+    yield a slope of exactly zero.
     """
-    usable = [(day, math.log(val)) for day, val in indexed_values if val > 0]
-    if len(usable) < 3:
+    pts = [(d, math.log(v)) for d, v in pairs if v > 0]
+    if len(pts) < 3:
         return 0.0
-    count = len(usable)
-    mean_day = sum(day for day, _ in usable) / count
-    mean_log = sum(lv for _, lv in usable) / count
-    spread = sum((day - mean_day) ** 2 for day, _ in usable)
-    if spread <= 0:
+    n = float(len(pts))
+    avg_day = sum(d for d, _ in pts) / n
+    avg_log = sum(lv for _, lv in pts) / n
+    denom = sum((d - avg_day) ** 2 for d, _ in pts)
+    if denom <= 0:
         return 0.0
-    cross = sum((day - mean_day) * (lv - mean_log) for day, lv in usable)
-    return cross / spread
+    numer = sum((d - avg_day) * (lv - avg_log) for d, lv in pts)
+    return numer / denom
 
 
-def raw_feats(game):
-    """Distil one game's raw record into the quantities the model eats."""
-    # Edge guard: a record with no daily history at all is treated as a
-    # single zero-traffic day instead of crashing on daily[-1]; records
-    # with any history (all valid input) are completely unaffected.
-    daily = game["daily_visits"] or [0]
-    visits = game["visits"]
+def _summarise(game):
+    """Reduce one raw game record to the summary numbers the model uses."""
+    # Guard for degenerate records: an empty history is read as one
+    # silent day so the indexing below never fails; genuine records
+    # always carry a history and are unaffected.
+    history = game["daily_visits"] or [0]
+    total = game["visits"]
 
-    last_day = daily[-1]
-    mean_3 = sum(daily[-3:]) / 3
-    mean_7 = sum(daily[-7:]) / 7
-    mean_all = sum(daily) / len(daily)
-    # The four days just before the final three, for acceleration.
-    earlier_4 = sum(daily[-7:-3]) / 4 if len(daily) >= 7 else mean_3
+    final_day = history[-1]
+    avg3 = sum(history[-3:]) / 3.0
+    avg7 = sum(history[-7:]) / 7.0
+    avg_all = sum(history) / len(history)
+    # The four days preceding the final three feed the acceleration
+    # ratio; short histories fall back to the 3-day average.
+    if len(history) >= 7:
+        prior4 = sum(history[-7:-3]) / 4.0
+    else:
+        prior4 = avg3
 
-    indexed = list(enumerate(daily))
-    trend_all = slope_fit(indexed)
-    trend_tail = slope_fit(indexed[-7:])
+    numbered = list(enumerate(history))
+    trend_full = _log_trend(numbered)
+    trend_week = _log_trend(numbered[-7:])
 
-    active_days = sum(1 for val in daily if val > 0)
-    peak_day = max(daily)
-    fav_rate = game["favorites"] / visits if visits else 0.0
-
-    def project(slope_cap, starting_rate):
-        # Compound the tail trend for HORIZON_DAYS days, never letting
-        # the daily growth rate drop below -5% or exceed the cap, and
-        # add the accumulated visits on top of the lifetime total.
-        rate = max(-0.05, min(slope_cap, trend_tail))
-        running = starting_rate
+    def compound(cap):
+        """Project 30 days of traffic at the (capped) weekly trend."""
+        growth = trend_week
+        if growth < -0.05:
+            growth = -0.05
+        elif growth > cap:
+            growth = cap
+        rate_today = avg3
         gained = 0.0
-        for step in range(HORIZON_DAYS):
-            if step:
-                running *= math.exp(rate)
-            gained += running
-        return visits + gained
+        for day_index in range(HORIZON_DAYS):
+            if day_index > 0:
+                rate_today *= math.exp(growth)
+            gained += rate_today
+        return total + gained
 
-    is_young = 1.0 if game["days_since_release"] <= 7 else 0.0
     return {
-        "v": visits,
-        "l1": last_day,
-        "l3": mean_3,
-        "l7": mean_7,
-        "l14": mean_all,
-        "sl_all": trend_all,
-        "sl_tail": trend_tail,
-        "nz": active_days,
-        "peak": peak_day,
-        "fav": fav_rate,
-        "sess": game["avg_session_min"],
+        "total": total,
+        "final": final_day,
+        "avg3": avg3,
+        "avg7": avg7,
+        "avg_all": avg_all,
+        "trend_full": trend_full,
+        "trend_week": trend_week,
+        "days_live": sum(1 for v in history if v > 0),
+        "peak": max(history),
+        "fav_ratio": (game["favorites"] / total) if total else 0.0,
+        "session": game["avg_session_min"],
         "age": game["days_since_release"],
-        "proj15": project(0.15, mean_3),
-        "proj25": project(0.25, mean_3),
-        "young": is_young,
-        "need_days": (TARGET_VISITS - visits) / max(1.0, mean_3),
-        "momentum": last_day / max(1.0, mean_7),
-        "accel": mean_3 / max(1.0, earlier_4),
+        "young": 1.0 if game["days_since_release"] <= 7 else 0.0,
+        "forecast_low": compound(0.15),
+        "forecast_high": compound(0.25),
+        "days_needed": (TARGET_VISITS - total) / max(1.0, avg3),
+        "momentum": final_day / max(1.0, avg7),
+        "accel": avg3 / max(1.0, prior4),
     }
 
 
-def vectorize(feats, context):
-    """Assemble the fixed 24-slot feature vector for one game.
+def _feature_row(stats, drift, rank_level, rank_slope):
+    """Build the 24-slot feature vector for one summarised game.
 
-    ``context`` carries the snapshot-wide drift figure and this game's
-    percentile ranks among the eligible games.
+    ``drift`` is the snapshot-wide traffic drift; ``rank_level`` and
+    ``rank_slope`` are this game's percentile ranks (0..1) for its
+    3-day traffic level and its weekly trend among the eligible games
+    of the same snapshot.
     """
     return [
         1.0,
-        math.log1p(feats["v"]) / 10,
-        math.log1p(feats["l3"]) / 7,
-        math.log1p(feats["l7"]) / 7,
-        math.log1p(feats["l1"]) / 7,
-        feats["sl_all"] * 5,
-        feats["sl_tail"] * 5,
-        feats["fav"] * 10,
-        feats["sess"] / 20,
-        min(feats["age"], 60) / 60,
-        feats["nz"] / 14,
-        feats["peak"] / max(1.0, feats["l1"]),
-        math.log1p(feats["proj15"]) / 12,
-        math.log1p(feats["proj25"]) / 12,
-        context["drift"],
-        feats["l3"] / max(1.0, feats["l14"]),
-        math.log1p(feats["need_days"]) / 5,
-        feats["momentum"],
-        feats["young"],
-        feats["sl_tail"] * feats["young"] * 5,
-        context["pct_l3"],
-        context["pct_slope"],
-        math.log1p(feats["accel"]) / 2,
-        feats["fav"] * feats["sess"] / 2,
+        math.log1p(stats["total"]) / 10.0,
+        math.log1p(stats["avg3"]) / 7.0,
+        math.log1p(stats["avg7"]) / 7.0,
+        math.log1p(stats["final"]) / 7.0,
+        stats["trend_full"] * 5.0,
+        stats["trend_week"] * 5.0,
+        stats["fav_ratio"] * 10.0,
+        stats["session"] / 20.0,
+        min(stats["age"], 60) / 60.0,
+        stats["days_live"] / 14.0,
+        stats["peak"] / max(1.0, stats["final"]),
+        math.log1p(stats["forecast_low"]) / 12.0,
+        math.log1p(stats["forecast_high"]) / 12.0,
+        drift,
+        stats["avg3"] / max(1.0, stats["avg_all"]),
+        math.log1p(stats["days_needed"]) / 5.0,
+        stats["momentum"],
+        stats["young"],
+        stats["trend_week"] * stats["young"] * 5.0,
+        rank_level,
+        rank_slope,
+        math.log1p(stats["accel"]) / 2.0,
+        stats["fav_ratio"] * stats["session"] / 2.0,
     ]
 
 
-def predict(snapshot):
-    """Return the ranked breakout picks for one snapshot (maybe empty)."""
+def _breakout_probability(row):
+    """Apply the standardised logistic regression to a feature row."""
+    score = 0.0
+    for slot, coef in enumerate(COEF):
+        score += coef * (row[slot] - CENTRE[slot]) / SPREAD[slot]
+    if score > 30.0:
+        score = 30.0
+    elif score < -30.0:
+        score = -30.0
+    return 1.0 / (1.0 + math.exp(-score))
+
+
+def rank_snapshot(snapshot):
+    """Return the ordered breakout picks for one snapshot dict."""
     games = snapshot["games"]
 
-    # Platform drift: traffic in the last two days versus the first two.
-    opening = sum(sum(g["daily_visits"][:2]) for g in games)
-    closing = sum(sum(g["daily_visits"][-2:]) for g in games)
-    drift = closing / max(1, opening)
+    # Platform drift compares the traffic of the last two days in each
+    # game's history with that of its first two days, summed over the
+    # whole snapshot.
+    head = sum(sum(g["daily_visits"][:2]) for g in games)
+    tail = sum(sum(g["daily_visits"][-2:]) for g in games)
+    drift = tail / max(1, head)
 
-    eligible = [g for g in games if g["visits"] < ELIGIBLE_BELOW]
-    if not eligible:
+    pool = [g for g in games if g["visits"] < ELIGIBLE_BELOW]
+    if not pool:
         return []
 
-    feats = [raw_feats(g) for g in eligible]
-    levels = sorted(f["l3"] for f in feats)
-    slopes = sorted(f["sl_tail"] for f in feats)
+    stats = [_summarise(g) for g in pool]
+    level_axis = sorted(s["avg3"] for s in stats)
+    slope_axis = sorted(s["trend_week"] for s in stats)
 
-    def percentile(sorted_values, value):
-        return bisect.bisect(sorted_values, value) / max(1, len(sorted_values))
+    def percentile(axis, value):
+        return bisect.bisect(axis, value) / max(1, len(axis))
 
-    probabilities = []
-    for f in feats:
-        context = {
-            "drift": drift,
-            "pct_l3": percentile(levels, f["l3"]),
-            "pct_slope": percentile(slopes, f["sl_tail"]),
-        }
-        vec = vectorize(f, context)
-        logit = sum(
-            coef * (vec[i] - MU[i]) / SD[i] for i, coef in enumerate(WTS)
+    chances = []
+    for s in stats:
+        row = _feature_row(
+            s,
+            drift,
+            percentile(level_axis, s["avg3"]),
+            percentile(slope_axis, s["trend_week"]),
         )
-        logit = max(-30.0, min(30.0, logit))
-        probabilities.append(1.0 / (1.0 + math.exp(-logit)))
+        chances.append(_breakout_probability(row))
 
-    expected = sum(probabilities)
-    best_projection = max(f["proj25"] for f in feats)
+    expected = sum(chances)
+    rosiest = max(s["forecast_high"] for s in stats)
 
-    # Snapshot-level gate: a falling platform, or a week where neither
-    # the expected breakout count nor the rosiest projection reaches
-    # the target, is reported as a quiet week with no picks at all.
+    # Snapshot gate: a non-rising platform is quiet by definition, and
+    # so is a week whose expected breakout count and best projection
+    # both fall short of the target.
     if drift < DRIFT_MIN:
         return []
-    if expected < EXPECTED_MIN and best_projection < TARGET_VISITS:
+    if expected < EXPECTED_MIN and rosiest < TARGET_VISITS:
         return []
 
-    how_many = max(
-        PICKS_MIN, min(PICKS_MAX, round(expected * 0.85), len(eligible))
-    )
-    by_probability = sorted(
-        range(len(probabilities)), key=lambda i: -probabilities[i]
-    )
-    return [eligible[i]["id"] for i in by_probability[:how_many]]
+    wanted = round(expected * 0.85)
+    if wanted > PICKS_MAX:
+        wanted = PICKS_MAX
+    if wanted > len(pool):
+        wanted = len(pool)
+    if wanted < PICKS_MIN:
+        wanted = PICKS_MIN
+
+    order = sorted(range(len(chances)), key=lambda i: -chances[i])
+    return [pool[i]["id"] for i in order[:wanted]]
 
 
 def main(argv):
-    in_dir = argv[1] if len(argv) > 1 else "/input"
-    out_dir = argv[2] if len(argv) > 2 else "/output"
-    os.makedirs(out_dir, exist_ok=True)
-    for name in sorted(os.listdir(in_dir)):
-        if not name.endswith(".in"):
+    source_dir = argv[1] if len(argv) > 1 else "/input"
+    dest_dir = argv[2] if len(argv) > 2 else "/output"
+    os.makedirs(dest_dir, exist_ok=True)
+    for entry in sorted(os.listdir(source_dir)):
+        if not entry.endswith(".in"):
             continue
-        with open(os.path.join(in_dir, name)) as handle:
-            snapshot = json.load(handle)
-        result = {"ranked": predict(snapshot)}
-        out_name = name[: -len(".in")] + ".out"
-        with open(os.path.join(out_dir, out_name), "w") as handle:
-            handle.write(json.dumps(result) + "\n")
+        with open(os.path.join(source_dir, entry)) as fh:
+            snapshot = json.load(fh)
+        payload = {"ranked": rank_snapshot(snapshot)}
+        out_name = entry[: -len(".in")] + ".out"
+        with open(os.path.join(dest_dir, out_name), "w") as fh:
+            fh.write(json.dumps(payload) + "\n")
 
 
 if __name__ == "__main__":

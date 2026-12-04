@@ -3,42 +3,54 @@
 Entry for the make.fun bounty "Undervisited Radar: Rank the Next Roblox
 Breakout" (u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4).
 
-`main.py` (pure Python 3 standard library, deterministic) reads each
-snapshot mounted at `/input/<id>.in` and writes `{"ranked": [...]}` to
-`/output/<id>.out`: the games still under 25,000 total visits that are
-most likely to pass 100,000 visits within the 30 days after the
-snapshot, likeliest first, at most 10 of them — or an empty list when
-the week looks quiet.
+## What it does
 
-## The model
+`main.py` is a self-contained Python 3 program (standard library only,
+fully deterministic). For every snapshot file `<id>.in` in the input
+directory it writes `{"ranked": [...]}` to `<id>.out` in the output
+directory. The ranked list holds the games that have fewer than 25,000
+lifetime visits at snapshot time yet are judged most likely to exceed
+100,000 visits during the following 30 days, most likely first, with
+at most ten entries. A snapshot with no credible candidate produces an
+empty list — the program would rather call a quiet week quiet than pad
+the ranking.
 
-Scoring is a logistic regression over 24 features per game:
+## How the model works
 
-- recent traffic levels — final day plus trailing 3-day, 7-day and
-  whole-window averages;
-- growth — least-squares slopes of log daily visits over the full
-  window and over the last seven days;
-- staying power — favourites per visit and average session minutes;
-- age in days, the number of days with any traffic, and the peak day
-  relative to the final day;
-- two 30-day projections that compound the tail slope under different
-  growth caps, the days the current pace would need to reach 100k,
-  short-term momentum and acceleration;
-- snapshot context — overall platform drift (last two days versus
-  first two) and the game's percentile rank for level and for slope
-  among the eligible games.
+Each eligible game is scored by a logistic regression on 24 features:
 
-The coefficients were fitted on the twelve public practice snapshots
-in the bounty kit. A snapshot-level gate sits on top of the per-game
-scores: if platform traffic is not drifting upward, or if the summed
-breakout probabilities and the best 30-day projection both stay low,
-the entry predicts no breakouts for that week. The number of picks
-scales with the expected breakout count, clamped between 4 and 10.
-The gate thresholds live in named constants at the top of `main.py`
-(`DRIFT_MIN`, `EXPECTED_MIN`, `PICKS_MIN`, `PICKS_MAX`, alongside
-`TARGET_VISITS` and `ELIGIBLE_BELOW`), and a game record with no daily
-history is treated as a single zero-traffic day rather than crashing;
-neither change alters the output on any valid snapshot.
+- **Traffic level** — final day, trailing 3-day and 7-day averages and
+  the whole-window average of daily visits, plus lifetime visits.
+- **Growth** — least-squares slopes of log daily visits over the full
+  window and over the last seven days.
+- **Engagement** — favourites per visit and average session minutes,
+  including their product.
+- **Shape of the history** — days since release, number of days with
+  any traffic, peak day relative to the final day, a "released within
+  the last week" flag and its interaction with the weekly slope.
+- **Forward view** — two 30-day projections that compound the weekly
+  slope (floored at −5% per day, capped at +15% and +25%), the number
+  of days the current pace would need to reach 100k, short-term
+  momentum and acceleration.
+- **Snapshot context** — platform drift (traffic of the last two days
+  versus the first two, summed over all games) and the game's
+  percentile rank among eligible games for both traffic level and
+  slope.
+
+The regression coefficients were fitted on the twelve public practice
+snapshots shipped with the bounty kit and are embedded in `main.py` as
+data tables.
+
+A gate sits above the per-game scores. If platform drift is below
+`DRIFT_MIN` (1.07) the week is reported quiet. It is also quiet when
+the summed breakout probabilities fall below `EXPECTED_MIN` (0.9) and
+even the most optimistic 30-day projection stays under the 100,000
+target. Otherwise the number of picks follows the expected breakout
+count, clamped between `PICKS_MIN` (4) and `PICKS_MAX` (10). All gate
+constants are named at the top of `main.py`, next to `TARGET_VISITS`
+and `ELIGIBLE_BELOW`. A game record with an empty daily history is
+treated as a single zero-traffic day instead of causing an error;
+this never changes the output for well-formed snapshots.
 
 ## Running it
 
@@ -46,11 +58,12 @@ neither change alters the output on any valid snapshot.
 python3 main.py <input-dir> <output-dir>
 ```
 
-With no arguments it defaults to `/input` and `/output`, matching how
-the grader mounts the files.
+Without arguments it reads `/input` and writes `/output`, matching
+the grader's mount points.
 
 ## Development score
 
-On the kit's public examples the entry scores a weighted 60.9/100
-under the bounty's scoring rule (the worked example and all three
-no-breakout weeks score perfectly).
+Scored with the bounty's rule on the kit's public examples (worked
+example weighted 4, each practice week weighted 8; a correct empty
+week earns full marks), this entry totals **60.9 / 100**. The worked
+example and all three no-breakout weeks score perfectly.
